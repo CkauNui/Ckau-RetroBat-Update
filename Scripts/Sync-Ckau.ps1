@@ -178,38 +178,76 @@ function Install-CustomCfgs {
     $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
 }
 
-# Gamepad through XInput (Xbox-compatible pads). Works in any console window, PadToKey is not needed.
+# Gamepad without any setup: XInput (Xbox) and winmm (any other DirectInput/HID pad, PlayStation etc.).
+# D-pad or left stick up/down - choose, any button - confirm, D-pad left - back/exit.
 $script:PadPrev = 0
+$script:PadOk = $false
+$script:PadError = ''
 try {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class CkauPad {
     [StructLayout(LayoutKind.Sequential)]
-    public struct State { public uint Packet; public ushort Buttons; public byte LT; public byte RT; public short LX; public short LY; public short RX; public short RY; }
-    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int i, out State s);
-    public static int Buttons() {
-        int r = 0;
-        for (int i = 0; i < 4; i++) { State s; if (XInputGetState(i, out s) == 0) r |= s.Buttons; }
+    public struct XState { public uint Packet; public ushort Buttons; public byte LT; public byte RT; public short LX; public short LY; public short RX; public short RY; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JoyInfo { public uint Size, Flags, X, Y, Z, R, U, V, Buttons, ButtonNumber, POV, Res1, Res2; }
+    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int i, out XState s);
+    [DllImport("winmm.dll")] static extern uint joyGetPosEx(uint id, ref JoyInfo info);
+    public static int Devices;
+    // bits: 1 up, 2 down, 4 left, 8 right, 16 any button
+    public static int Poll() {
+        int r = 0, n = 0;
+        try {
+            for (int i = 0; i < 4; i++) {
+                XState s;
+                if (XInputGetState(i, out s) != 0) continue;
+                n++;
+                if ((s.Buttons & 0x1) != 0 || s.LY > 16000) r |= 1;
+                if ((s.Buttons & 0x2) != 0 || s.LY < -16000) r |= 2;
+                if ((s.Buttons & 0x4) != 0 || s.LX < -16000) r |= 4;
+                if ((s.Buttons & 0x8) != 0 || s.LX > 16000) r |= 8;
+                if ((s.Buttons & 0xF3F0) != 0) r |= 16;
+            }
+        } catch { }
+        try {
+            for (uint i = 0; i < 16; i++) {
+                JoyInfo j = new JoyInfo(); j.Size = 52; j.Flags = 255;
+                if (joyGetPosEx(i, ref j) != 0) continue;
+                n++;
+                if (j.POV != 0xFFFF && j.POV <= 35999) {
+                    if (j.POV >= 31500 || j.POV <= 4500) r |= 1;
+                    if (j.POV >= 4500 && j.POV <= 13500) r |= 8;
+                    if (j.POV >= 13500 && j.POV <= 22500) r |= 2;
+                    if (j.POV >= 22500 && j.POV <= 31500) r |= 4;
+                }
+                if (j.Y < 16384) r |= 1;
+                if (j.Y > 49152) r |= 2;
+                if (j.X < 16384) r |= 4;
+                if (j.X > 49152) r |= 8;
+                if (j.Buttons != 0) r |= 16;
+            }
+        } catch { }
+        Devices = n;
         return r;
     }
 }
 '@
     $script:PadOk = $true
-    $script:PadPrev = [CkauPad]::Buttons()
+    $script:PadPrev = [CkauPad]::Poll()
 }
-catch { $script:PadOk = $false }
+catch { $script:PadError = $_.Exception.Message }
 
-# returns up / down / enter / zero on a new button press, otherwise nothing
+# returns up / down / enter / zero on a new press, otherwise nothing
 function Get-PadAction {
     if (-not $script:PadOk) { return $null }
-    try { $now = [CkauPad]::Buttons() } catch { $script:PadOk = $false; return $null }
+    try { $now = [CkauPad]::Poll() } catch { $script:PadOk = $false; return $null }
     $new = $now -band (-bnot $script:PadPrev)
     $script:PadPrev = $now
-    if ($new -band 0x0001) { return 'up' }                # D-pad up
-    if ($new -band 0x0002) { return 'down' }              # D-pad down
-    if ($new -band 0x1010) { return 'enter' }             # A or Start
-    if ($new -band 0x2020) { return 'zero' }              # B or Back/Select
+    if ($new -band 1)  { return 'up' }
+    if ($new -band 2)  { return 'down' }
+    if ($new -band 4)  { return 'zero' }
+    if ($new -band 16) { return 'enter' }
     return $null
 }
 
@@ -220,7 +258,9 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     $end = (Get-Date).AddSeconds($Seconds)
     $shown = -1; $first = $true; $top = 0
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
-    if ($script:PadOk) { Write-Host '  Геймпад: D-pad - выбор, A или Start - подтвердить, B или Select - 0' -ForegroundColor DarkGray }
+    if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
+    elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
+    else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): D-pad вверх/вниз - выбор, любая кнопка - подтвердить, D-pad влево - назад" -ForegroundColor DarkGray }
     while ($true) {
         $left = 0
         if ($Seconds -gt 0) { $left = [int][Math]::Ceiling(($end - (Get-Date)).TotalSeconds); if ($left -le 0) { return $Items[$Default].Id } }
