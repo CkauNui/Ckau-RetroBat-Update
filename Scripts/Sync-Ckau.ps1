@@ -1,0 +1,277 @@
+﻿# Menu and incremental synchronization of GitHub folders (no Git needed).
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+
+$Base      = Split-Path -Parent $PSScriptRoot
+$Root      = Split-Path -Parent (Split-Path -Parent $Base)
+$EsDir     = Join-Path $Root 'emulationstation\.emulationstation'
+$Themes    = Join-Path $EsDir 'themes'
+$StateDir  = Join-Path $Base 'State'
+$BackupDir = Join-Path $Base ('Backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$CustomDir = Join-Path $EsDir 'Custom-cfgs'
+New-Item -ItemType Directory -Path $StateDir, $CustomDir -Force | Out-Null
+# keep only the 5 newest backup folders
+$old = Get-ChildItem -LiteralPath (Join-Path $Base 'Backup') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -Skip 5
+foreach ($d in $old) { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+
+# git blob hash, the same value GitHub reports for every file
+function Get-BlobSha([string]$Path) {
+    $sha = [Security.Cryptography.SHA1]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $head = [Text.Encoding]::ASCII.GetBytes("blob $($stream.Length)`0")
+        $null = $sha.TransformBlock($head, 0, $head.Length, $head, 0)
+        $buf = New-Object byte[] 1048576
+        while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) { $null = $sha.TransformBlock($buf, 0, $n, $buf, 0) }
+        $null = $sha.TransformFinalBlock($buf, 0, 0)
+        return -join ($sha.Hash | ForEach-Object { $_.ToString('x2') })
+    }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+
+function New-Entry([string]$Path, [string]$Sha) {
+    $i = Get-Item -LiteralPath $Path -Force
+    return @{ sha = $Sha; size = $i.Length; time = $i.LastWriteTimeUtc.Ticks }
+}
+
+# hash of a local file; unchanged size and time mean the stored hash is still valid
+function Get-LocalSha([string]$Path, $Entry) {
+    $i = Get-Item -LiteralPath $Path -Force
+    if ($Entry -and $i.Length -eq $Entry.size -and $i.LastWriteTimeUtc.Ticks -eq $Entry.time) { return $Entry.sha }
+    return Get-BlobSha $Path
+}
+
+# backups exist only for es_systems_*.cfg (the user's own work); theme and addons are never backed up
+function Backup-File([string]$Path, [string]$Name, [string]$Rel) {
+    if ($Name -ne 'systems') { return }
+    $to = Join-Path (Join-Path $BackupDir $Name) $Rel
+    New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
+    Copy-Item -LiteralPath $Path -Destination $to -Force
+}
+
+function Get-Url([string]$Url, [string]$OutFile) {
+    $opts = @()
+    if ($env:CURL_OPTS) { $opts += $env:CURL_OPTS }
+    & curl.exe @opts -f -L --retry 3 -o $OutFile $Url
+    if ($LASTEXITCODE -ne 0) { throw "ошибка загрузки: $Url" }
+}
+
+function Sync-Folder {
+    param($Title, $Name, $Repo, $Branch, $Prefix, $Filter, $Dest, [switch]$CheckXml)
+
+    Write-Host "`n== $Title ==" -ForegroundColor Cyan
+    $tree = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/git/trees/${Branch}?recursive=1" -Headers @{ 'User-Agent' = 'Ckau-Update' }
+    if ($tree.truncated) { throw 'GitHub вернул неполный список файлов' }
+
+    $remote = @{}
+    foreach ($item in $tree.tree) {
+        if ($item.type -ne 'blob' -or -not $item.path.StartsWith($Prefix)) { continue }
+        $rel = $item.path.Substring($Prefix.Length)
+        if ($rel -like '.git*') { continue }
+        if ($Filter -and ($rel -notlike $Filter -or $rel.Contains('/'))) { continue }
+        $remote[$rel] = $item.sha
+    }
+    # never delete everything because of a wrong repository or folder
+    if ($remote.Count -eq 0) { throw "в репозитории $Repo нет файлов для синхронизации" }
+
+    $stateFile = Join-Path $StateDir "$Name.json"
+    $state = @{}
+    if (Test-Path -LiteralPath $stateFile) {
+        $json = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $json.PSObject.Properties) { $state[$p.Name] = $p.Value }
+    }
+
+    $need = @(); $kept = @(); $done = 0; $removed = 0
+    $tmp = Join-Path $Base ('Temp-' + $Name)
+    try {
+        foreach ($rel in $remote.Keys) {
+            $path = Join-Path $Dest $rel
+            if (-not (Test-Path -LiteralPath $path)) { $need += $rel; continue }
+            $old = $state[$rel]
+            $local = Get-LocalSha $path $old
+            if ($local -eq $remote[$rel]) { $state[$rel] = New-Entry $path $local }
+            elseif ($old -and $local -ne $old.sha) { $kept += $rel }          # edited by the user
+            else { $need += $rel }
+        }
+
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+        New-Item -ItemType Directory -Path $tmp | Out-Null
+        $unpacked = $null
+        if ($need.Count -gt 150) {
+            Write-Host "Файлов к загрузке: $($need.Count). Скачиваю архив целиком..."
+            $zip = Join-Path $tmp 'repo.zip'
+            Get-Url "https://github.com/$Repo/archive/refs/heads/$Branch.zip" $zip
+            & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $tmp
+            Remove-Item -LiteralPath $zip -Force
+            $top = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
+            if ($top) { $unpacked = $top.FullName }
+        }
+
+        foreach ($rel in $need) {
+            $source = $null
+            if ($unpacked) {
+                $c = Join-Path $unpacked ($Prefix + $rel)
+                if ((Test-Path -LiteralPath $c) -and (Get-BlobSha $c) -eq $remote[$rel]) { $source = $c }
+            }
+            if (-not $source) {
+                $source = Join-Path $tmp 'one.file'
+                $url = (($Prefix + $rel).Split('/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+                Get-Url "https://raw.githubusercontent.com/$Repo/$Branch/$url" $source
+                if ((Get-BlobSha $source) -ne $remote[$rel]) { Write-Host "Пропущен (не совпала сумма): $rel" -ForegroundColor Yellow; continue }
+            }
+            if ($CheckXml) {
+                try { $null = [xml](Get-Content -LiteralPath $source -Raw -Encoding UTF8) }
+                catch { Write-Host "Пропущен (ошибка XML): $rel" -ForegroundColor Yellow; continue }
+            }
+            $path = Join-Path $Dest $rel
+            New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+            # a file we installed earlier and the user did not touch is replaced without a backup
+            if ((Test-Path -LiteralPath $path) -and -not $state.ContainsKey($rel) -and -not (Test-Path -LiteralPath (Join-Path $CustomDir $rel))) { Backup-File $path $Name $rel }
+            Move-Item -LiteralPath $source -Destination $path -Force
+            $state[$rel] = New-Entry $path $remote[$rel]
+            $done++
+        }
+
+        # files removed from the repository: delete only what we installed
+        foreach ($rel in @($state.Keys)) {
+            if ($remote.ContainsKey($rel)) { continue }
+            $path = Join-Path $Dest $rel
+            if (Test-Path -LiteralPath $path) {
+                if ((Get-LocalSha $path $state[$rel]) -ne $state[$rel].sha) { Backup-File $path $Name $rel }
+                Remove-Item -LiteralPath $path -Force
+                $removed++
+            }
+            $state.Remove($rel)
+        }
+    }
+    finally {
+        $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    }
+    Write-Host "Обновлено: $done, удалено: $removed"
+    if ($kept.Count) { Write-Host "Оставлены ваши изменённые файлы: $($kept.Count)" -ForegroundColor Yellow }
+}
+
+# the user's own files from Custom-cfgs always win
+function Install-CustomCfgs {
+    $stateFile = Join-Path $StateDir 'systems.json'
+    $state = @{}
+    if (Test-Path -LiteralPath $stateFile) {
+        $json = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $json.PSObject.Properties) { $state[$p.Name] = $p.Value }
+    }
+    foreach ($f in Get-ChildItem -LiteralPath $CustomDir -Filter 'es_systems_*.cfg' -File) {
+        $target = Join-Path $EsDir $f.Name
+        $sha = Get-BlobSha $f.FullName
+        if (Test-Path -LiteralPath $target) {
+            $cur = Get-BlobSha $target
+            # backup only a file the script did not install (the user's own edit)
+            if ($cur -ne $sha -and (-not $state.ContainsKey($f.Name) -or $state[$f.Name].sha -ne $cur)) { Backup-File $target 'systems' $f.Name }
+        }
+        Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+        # remembered, so removing the file from Custom-cfgs brings the repository version back
+        if ($state.ContainsKey($f.Name)) { $state[$f.Name] = New-Entry $target $sha }
+        Write-Host "Ваш конфиг применён: $($f.Name)"
+    }
+    $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+}
+
+# Menu: arrows move, Enter confirms, digits pick directly (a gamepad can send the same keys via PadToKey)
+function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
+    while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
+    $sel = $Default
+    $end = (Get-Date).AddSeconds($Seconds)
+    $shown = -1; $first = $true; $top = 0
+    Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
+    while ($true) {
+        $left = 0
+        if ($Seconds -gt 0) { $left = [int][Math]::Ceiling(($end - (Get-Date)).TotalSeconds); if ($left -le 0) { return $Items[$Default].Id } }
+        $shown = $left
+        if (-not $first) { [Console]::SetCursorPosition(0, $top) }
+        for ($i = 0; $i -lt $Items.Count; $i++) {
+            $text = ('  {0} {1} - {2}' -f $(if ($i -eq $sel) { '>' } else { ' ' }), $Items[$i].Key, $Items[$i].Text).PadRight(72)
+            if ($i -eq $sel) { Write-Host $text -ForegroundColor Black -BackgroundColor Gray } else { Write-Host $text }
+        }
+        $status = if ($left -gt 0) { "  Без выбора через $left сек. будет выбрано: $($Items[$Default].Text)" } else { '' }
+        Write-Host $status.PadRight(72)
+        if ($first) { $top = [Console]::CursorTop - ($Items.Count + 1); $first = $false }
+        $redraw = $false
+        while (-not $redraw) {
+            if ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                $Seconds = 0                                   # any key stops the countdown
+                if ($key.Key -eq 'UpArrow') { $sel = ($sel + $Items.Count - 1) % $Items.Count }
+                elseif ($key.Key -eq 'DownArrow') { $sel = ($sel + 1) % $Items.Count }
+                elseif ($key.Key -eq 'Enter') { return $Items[$sel].Id }
+                else {
+                    $c = [string]$key.KeyChar
+                    foreach ($it in $Items) { if ($c -and $it.Key -eq $c) { return $it.Id } }
+                }
+                $redraw = $true
+            }
+            elseif ($Seconds -gt 0) {
+                $now = [int][Math]::Ceiling(($end - (Get-Date)).TotalSeconds)
+                if ($now -ne $shown) { $redraw = $true } else { Start-Sleep -Milliseconds 100 }
+            }
+            else { Start-Sleep -Milliseconds 100 }
+        }
+    }
+}
+
+$selected = $null
+while (-not $selected) {
+    $mainItems = @(
+        @{ Key = '1'; Id = 'systems'; Text = 'Скачать/Обновить кастомные системы' }
+        @{ Key = '2'; Id = 'theme';   Text = 'Скачать/Обновить тему "Ckau-Book"' }
+        @{ Key = '3'; Id = 'addons';  Text = 'Скачать/Обновить аддоны' }
+        @{ Key = '4'; Id = 'all';     Text = 'Обновить всё' }
+        @{ Key = '0'; Id = 'exit';    Text = 'Выход' }
+    )
+    switch (Select-Item 'CKAU UPDATE' $mainItems 3 30) {
+        'all'     { $selected = 'systems', 'theme', '4k', 'video' }
+        'systems' { $selected = @('systems') }
+        'theme'   { $selected = @('theme') }
+        'exit'    { exit 0 }
+        'addons' {
+            $addonItems = @(
+                @{ Key = '1'; Id = '4k';    Text = '4K-изображения систем (около 875 МБ)' }
+                @{ Key = '2'; Id = 'video'; Text = 'HD-видео (около 1,3 ГБ)' }
+                @{ Key = '3'; Id = 'both';  Text = 'Оба аддона' }
+                @{ Key = '0'; Id = 'back';  Text = 'Назад' }
+            )
+            switch (Select-Item 'АДДОНЫ' $addonItems 2 0) {
+                '4k'    { $selected = @('4k') }
+                'video' { $selected = @('video') }
+                'both'  { $selected = '4k', 'video' }
+            }
+        }
+    }
+}
+
+$jobs = @{
+    systems = @{ Title = 'Кастомные системы'; Name = 'systems'; Repo = $env:CKAU_SYSTEMS_REPO; Branch = $env:CKAU_SYSTEMS_BRANCH
+                 Prefix = '.emulationstation/'; Filter = 'es_systems_*.cfg'; Dest = $EsDir; CheckXml = $true }
+    theme   = @{ Title = 'Тема Ckau-Book'; Name = 'theme'; Repo = $env:CKAU_THEME_REPO; Branch = $env:CKAU_THEME_BRANCH
+                 Prefix = ''; Dest = (Join-Path $Themes 'ckau-book') }
+    '4k'    = @{ Title = '4K-изображения'; Name = 'addon-4k'; Repo = $env:CKAU_4K_REPO; Branch = $env:CKAU_4K_BRANCH
+                 Prefix = 'ckau-book-addons/'; Dest = (Join-Path $Themes 'ckau-book-addons') }
+    video   = @{ Title = 'HD-видео'; Name = 'addon-video'; Repo = $env:CKAU_VIDEO_REPO; Branch = $env:CKAU_VIDEO_BRANCH
+                 Prefix = 'ckau-book-addons/'; Dest = (Join-Path $Themes 'ckau-book-addons') }
+}
+
+$errors = 0
+foreach ($id in $selected) {
+    $job = $jobs[$id]
+    try { Sync-Folder @job }
+    catch { $errors++; Write-Host "Ошибка: $($_.Exception.Message)" -ForegroundColor Red }
+    if ($id -eq 'systems') {
+        try { Install-CustomCfgs }
+        catch { $errors++; Write-Host "Ошибка: $($_.Exception.Message)" -ForegroundColor Red }
+    }
+}
+
+if ($errors) { Write-Host "`nЗавершено с ошибками: $errors. Запустите обновление позже." -ForegroundColor Yellow }
+else { Write-Host "`nГотово." -ForegroundColor Green }
+Write-Host 'Перезапустите RetroBat, чтобы изменения вступили в силу.'

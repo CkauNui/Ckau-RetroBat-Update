@@ -1,0 +1,10 @@
+{
+    "actions_player1": [
+        { "trigger": "up",     "type": "key", "target": "KEY_UP",    "description": "Вверх" },
+        { "trigger": "down",   "type": "key", "target": "KEY_DOWN",  "description": "Вниз" },
+        { "trigger": "a",      "type": "key", "target": "KEY_ENTER", "description": "Выбрать" },
+        { "trigger": "start",  "type": "key", "target": "KEY_ENTER", "description": "Выбрать" },
+        { "trigger": "b",      "type": "key", "target": "KEY_0",     "description": "Назад / выход" },
+        { "trigger": "select", "type": "key", "target": "KEY_0",     "description": "Назад / выход" }
+    ]
+}
