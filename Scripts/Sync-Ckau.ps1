@@ -257,6 +257,7 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     $sel = $Default
     $end = (Get-Date).AddSeconds($Seconds)
     $shown = -1; $first = $true; $top = 0
+    Clear-Host                                               # every menu on a clean screen
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
     if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
     elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
