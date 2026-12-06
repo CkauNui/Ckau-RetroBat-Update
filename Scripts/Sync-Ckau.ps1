@@ -1,5 +1,4 @@
 ﻿# Menu and incremental synchronization of GitHub folders (no Git needed).
-param([switch]$SetThemeOnly)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -121,8 +120,12 @@ function Set-ThemeSet([string]$Name = 'ckau-book') {
     $pattern = '(<string\s+name="ThemeSet"\s+value=")[^"]*(")'
     if ([regex]::IsMatch($text, $pattern)) { $new = [regex]::Replace($text, $pattern, '${1}' + $Name + '${2}') }
     else {
-        $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
-        $new = $text.TrimEnd() + $nl + '<string name="ThemeSet" value="' + $Name + '" />' + $nl
+        $nl   = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $line = '    <string name="ThemeSet" value="' + $Name + '" />' + $nl
+        $end  = $text.LastIndexOf('</config>')
+        # the settings file is <config>...</config>: the line must stay inside
+        if ($end -ge 0) { $new = $text.Insert($end, $line) }
+        else { $new = $text.TrimEnd() + $nl + $line }
     }
     if ($new -ceq $text) { return 'ok' }
     Copy-Item -LiteralPath $file -Destination "$file.ckau.bak" -Force
@@ -130,14 +133,6 @@ function Set-ThemeSet([string]$Name = 'ckau-book') {
     if ($hasBom) { $out = [byte[]](@(0xEF, 0xBB, 0xBF) + $out) }
     [IO.File]::WriteAllBytes($file, $out)
     return 'ok'
-}
-
-# background mode: EmulationStation rewrites its settings on exit, so wait for it and set the theme afterwards
-if ($SetThemeOnly) {
-    $until = (Get-Date).AddHours(3)
-    while ((Get-Date) -lt $until -and (Get-Process -Name emulationstation -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 500 }
-    try { $null = Set-ThemeSet } catch { }
-    exit 0
 }
 
 function Sync-Folder {
@@ -327,6 +322,29 @@ public static class CkauPad {
 }
 catch { $script:PadError = $_.Exception.Message }
 
+# Maximize the window (works for Windows Terminal and the classic console). Off: set CKAU_MAXIMIZE=0
+if ($env:CKAU_MAXIMIZE -ne '0') {
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CkauWin {
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    public static void Maximize(string title) {
+        IntPtr h = FindWindow(null, title);
+        if (h == IntPtr.Zero) h = GetConsoleWindow();
+        if (h != IntPtr.Zero) ShowWindow(h, 3);
+    }
+}
+'@
+        [CkauWin]::Maximize($Host.UI.RawUI.WindowTitle)
+        Start-Sleep -Milliseconds 400
+    }
+    catch { }
+}
+
 # returns up / down / enter / zero on a new press, otherwise nothing
 function Get-PadAction {
     if (-not $script:PadOk) { return $null }
@@ -390,7 +408,7 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
     if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
     elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
-    else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): крестовина: вверх/вниз - выбор, вправо или любая кнопка - подтвердить, влево - назад" -ForegroundColor DarkGray }
+    else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): Крестовина Вверх/Вниз - выбор, Вправо или ABXY - подтвердить, Влево - назад" -ForegroundColor DarkGray }
     try { [Console]::CursorVisible = $false } catch { }      # no blinking text cursor while the menu redraws
     try {
     while ($true) {
@@ -501,10 +519,6 @@ foreach ($id in $selected) {
                 if ($res -eq 'ok') {
                     $script:ThemeSelected = $true
                     Write-Host '  Тема ckau-book выбрана в настройках EmulationStation' -ForegroundColor Green
-                    if (Get-Process -Name emulationstation -ErrorAction SilentlyContinue) {
-                        # ES may overwrite its settings on exit, a hidden helper sets the theme again afterwards
-                        Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-SetThemeOnly'
-                    }
                 }
                 else { Write-Host "  Тему в настройках выбрать не удалось: $res" -ForegroundColor Yellow }
             }
