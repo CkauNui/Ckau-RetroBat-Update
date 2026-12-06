@@ -261,6 +261,8 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
     elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
     else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): D-pad вверх/вниз - выбор, любая кнопка - подтвердить, D-pad влево - назад" -ForegroundColor DarkGray }
+    try { [Console]::CursorVisible = $false } catch { }      # no blinking text cursor while the menu redraws
+    try {
     while ($true) {
         $left = 0
         if ($Seconds -gt 0) { $left = [int][Math]::Ceiling(($end - (Get-Date)).TotalSeconds); if ($left -le 0) { return $Items[$Default].Id } }
@@ -303,6 +305,8 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
             else { Start-Sleep -Milliseconds 100 }
         }
     }
+    }
+    finally { try { [Console]::CursorVisible = $true } catch { } }
 }
 
 $selected = $null
