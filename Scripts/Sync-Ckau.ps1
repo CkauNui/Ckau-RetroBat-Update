@@ -322,29 +322,6 @@ public static class CkauPad {
 }
 catch { $script:PadError = $_.Exception.Message }
 
-# Maximize the window (works for Windows Terminal and the classic console). Off: set CKAU_MAXIMIZE=0
-if ($env:CKAU_MAXIMIZE -ne '0') {
-    try {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CkauWin {
-    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
-    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
-    public static void Maximize(string title) {
-        IntPtr h = FindWindow(null, title);
-        if (h == IntPtr.Zero) h = GetConsoleWindow();
-        if (h != IntPtr.Zero) ShowWindow(h, 3);
-    }
-}
-'@
-        [CkauWin]::Maximize($Host.UI.RawUI.WindowTitle)
-        Start-Sleep -Milliseconds 400
-    }
-    catch { }
-}
-
 # returns up / down / enter / zero on a new press, otherwise nothing
 function Get-PadAction {
     if (-not $script:PadOk) { return $null }
