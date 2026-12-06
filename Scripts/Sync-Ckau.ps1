@@ -1,4 +1,5 @@
 ﻿# Menu and incremental synchronization of GitHub folders (no Git needed).
+param([switch]$SetThemeOnly)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -51,12 +52,92 @@ function Backup-File([string]$Path, [string]$Name, [string]$Rel) {
     Copy-Item -LiteralPath $Path -Destination $to -Force
 }
 
+# a status line that is rewritten in place
+$script:Inline = $false
+function Write-Inline([string]$Text) {
+    Write-Host ("`r" + $Text.PadRight(72)) -NoNewline
+    $script:Inline = $true
+}
+function End-Inline {
+    if ($script:Inline) { Write-Host; $script:Inline = $false }
+    try { [Console]::CursorVisible = $true } catch { }
+}
+
 function Get-Url([string]$Url, [string]$OutFile, [switch]$Progress) {
-    # small files are silent, big archives show a progress bar
-    $opts = @(); if ($Progress) { $opts += '-#' } else { $opts += '-s', '-S' }
-    if ($env:CURL_OPTS) { $opts += $env:CURL_OPTS }
-    & curl.exe @opts -f -L --retry 3 -o $OutFile $Url
-    if ($LASTEXITCODE -ne 0) { throw "ошибка загрузки: $Url" }
+    $opts = @('-s', '-S', '-f', '-L', '--retry', '3')
+    if ($env:CURL_OPTS) { $opts += @($env:CURL_OPTS -split '\s+' | Where-Object { $_ }) }
+    $opts += '-o', $OutFile, $Url
+    if (-not $Progress) {
+        & curl.exe @opts
+        if ($LASTEXITCODE -ne 0) { throw "ошибка загрузки: $Url" }
+        return
+    }
+    # big archive: show downloaded size and speed (the total size is unknown, GitHub builds the zip on the fly)
+    $argLine = ($opts | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+    $p = Start-Process -FilePath 'curl.exe' -ArgumentList $argLine -NoNewWindow -PassThru
+    $null = $p.Handle
+    $start = Get-Date; $lastT = $start; $lastSize = 0; $speed = 0; $size = 0
+    try { [Console]::CursorVisible = $false } catch { }
+    while (-not $p.HasExited) {
+        Start-Sleep -Milliseconds 500
+        $size = 0
+        if (Test-Path -LiteralPath $OutFile) { $size = (Get-Item -LiteralPath $OutFile).Length }
+        $now = Get-Date
+        $dt = ($now - $lastT).TotalSeconds
+        if ($dt -ge 1) { $speed = ($size - $lastSize) / $dt; $lastT = $now; $lastSize = $size }
+        Write-Inline ('  Скачивание: {0:N0} МБ    {1:N1} МБ/с    {2:mm\:ss}' -f ($size / 1MB), ($speed / 1MB), ($now - $start))
+    }
+    $p.WaitForExit()
+    End-Inline
+    if ($p.ExitCode -ne 0) { throw "ошибка загрузки: $Url (код $($p.ExitCode))" }
+    if (Test-Path -LiteralPath $OutFile) { $size = (Get-Item -LiteralPath $OutFile).Length }
+    Write-Host ('  Скачано: {0:N0} МБ за {1:mm\:ss}' -f ($size / 1MB), ((Get-Date) - $start)) -ForegroundColor Gray
+}
+
+# runs a program and shows that something is happening
+function Invoke-Tracked([string]$File, [string]$ArgLine, [string]$Text) {
+    $p = Start-Process -FilePath $File -ArgumentList $ArgLine -NoNewWindow -PassThru
+    $null = $p.Handle
+    $start = Get-Date; $spin = '|', '/', '-', '\'; $i = 0
+    try { [Console]::CursorVisible = $false } catch { }
+    while (-not $p.HasExited) {
+        Write-Inline ('  {0}... {1}  {2:mm\:ss}' -f $Text, $spin[$i % 4], ((Get-Date) - $start))
+        $i++; Start-Sleep -Milliseconds 250
+    }
+    $p.WaitForExit()
+    End-Inline
+    if ($p.ExitCode -ne 0) { throw "ошибка: $Text (код $($p.ExitCode))" }
+}
+
+# es_settings.cfg: select the theme (UTF-8 with or without BOM is kept)
+function Set-ThemeSet([string]$Name = 'ckau-book') {
+    $file = Join-Path $EsDir 'es_settings.cfg'
+    if (-not (Test-Path -LiteralPath $file)) { return 'нет файла es_settings.cfg' }
+    $bytes  = [IO.File]::ReadAllBytes($file)
+    $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    $utf8   = New-Object System.Text.UTF8Encoding($false, $true)
+    $offset = if ($hasBom) { 3 } else { 0 }
+    $text   = $utf8.GetString($bytes, $offset, $bytes.Length - $offset)
+    $pattern = '(<string\s+name="ThemeSet"\s+value=")[^"]*(")'
+    if ([regex]::IsMatch($text, $pattern)) { $new = [regex]::Replace($text, $pattern, '${1}' + $Name + '${2}') }
+    else {
+        $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $new = $text.TrimEnd() + $nl + '<string name="ThemeSet" value="' + $Name + '" />' + $nl
+    }
+    if ($new -ceq $text) { return 'ok' }
+    Copy-Item -LiteralPath $file -Destination "$file.ckau.bak" -Force
+    $out = $utf8.GetBytes($new)
+    if ($hasBom) { $out = [byte[]](@(0xEF, 0xBB, 0xBF) + $out) }
+    [IO.File]::WriteAllBytes($file, $out)
+    return 'ok'
+}
+
+# background mode: EmulationStation rewrites its settings on exit, so wait for it and set the theme afterwards
+if ($SetThemeOnly) {
+    $until = (Get-Date).AddHours(3)
+    while ((Get-Date) -lt $until -and (Get-Process -Name emulationstation -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 500 }
+    try { $null = Set-ThemeSet } catch { }
+    exit 0
 }
 
 function Sync-Folder {
@@ -104,13 +185,16 @@ function Sync-Folder {
             Write-Host "  Файлов к загрузке: $($need.Count). Скачиваю архив целиком..." -ForegroundColor Gray
             $zip = Join-Path $tmp 'repo.zip'
             Get-Url "https://github.com/$Repo/archive/refs/heads/$Branch.zip" $zip -Progress
-            & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $tmp
+            Invoke-Tracked "$env:SystemRoot\System32\tar.exe" ('-xf "{0}" -C "{1}"' -f $zip, $tmp) 'Распаковка архива'
             Remove-Item -LiteralPath $zip -Force
             $top = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
             if ($top) { $unpacked = $top.FullName }
         }
 
+        $idx = 0
         foreach ($rel in $need) {
+            $idx++
+            if ($need.Count -ge 20 -and ($idx % 20 -eq 0 -or $idx -eq $need.Count)) { Write-Inline "  Установка файлов: $idx из $($need.Count)" }
             $source = $null
             if ($unpacked) {
                 $c = Join-Path $unpacked ($Prefix + $rel)
@@ -120,11 +204,11 @@ function Sync-Folder {
                 $source = Join-Path $tmp 'one.file'
                 $url = (($Prefix + $rel).Split('/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
                 Get-Url "https://raw.githubusercontent.com/$Repo/$Branch/$url" $source
-                if ((Get-BlobSha $source) -ne $remote[$rel]) { Write-Host "  Пропущен (не совпала сумма): $rel" -ForegroundColor Yellow; $skipped++; continue }
+                if ((Get-BlobSha $source) -ne $remote[$rel]) { End-Inline; Write-Host "  Пропущен (не совпала сумма): $rel" -ForegroundColor Yellow; $skipped++; continue }
             }
             if ($CheckXml) {
                 try { $null = [xml](Get-Content -LiteralPath $source -Raw -Encoding UTF8) }
-                catch { Write-Host "  Пропущен (ошибка XML): $rel" -ForegroundColor Yellow; $skipped++; continue }
+                catch { End-Inline; Write-Host "  Пропущен (ошибка XML): $rel" -ForegroundColor Yellow; $skipped++; continue }
             }
             $path = Join-Path $Dest $rel
             New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
@@ -135,6 +219,7 @@ function Sync-Folder {
             $done++
         }
 
+        End-Inline
         # files removed from the repository: delete only what we installed
         foreach ($rel in @($state.Keys)) {
             if ($remote.ContainsKey($rel)) { continue }
@@ -251,12 +336,13 @@ function Get-PadAction {
     if ($new -band 1)  { return 'up' }
     if ($new -band 2)  { return 'down' }
     if ($new -band 4)  { return 'zero' }
-    if ($new -band 16) { return 'enter' }
+    if ($new -band 24) { return 'enter' }                 # D-pad right or any button
     return $null
 }
 
 $script:Report = @()
 $script:CustomApplied = 0
+$script:ThemeSelected = $false
 
 # section header: [2/4] Title and a thin line
 function Show-Step([string]$Step, [string]$Title) {
@@ -304,7 +390,7 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
     if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
     elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
-    else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): D-pad вверх/вниз - выбор, любая кнопка - подтвердить, D-pad влево - назад" -ForegroundColor DarkGray }
+    else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): крестовина: вверх/вниз - выбор, вправо или любая кнопка - подтвердить, влево - назад" -ForegroundColor DarkGray }
     try { [Console]::CursorVisible = $false } catch { }      # no blinking text cursor while the menu redraws
     try {
     while ($true) {
@@ -407,6 +493,24 @@ foreach ($id in $selected) {
         $script:Report += , @{ Title = $job.Title; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $_.Exception.Message }
         Write-Host "  Ошибка: $($_.Exception.Message)" -ForegroundColor Red
     }
+    if ($id -eq 'theme') {
+        $last = $script:Report[-1]
+        if ($last -and -not $last.Error -and $last.Done -gt 0) {
+            try {
+                $res = Set-ThemeSet 'ckau-book'
+                if ($res -eq 'ok') {
+                    $script:ThemeSelected = $true
+                    Write-Host '  Тема ckau-book выбрана в настройках EmulationStation' -ForegroundColor Green
+                    if (Get-Process -Name emulationstation -ErrorAction SilentlyContinue) {
+                        # ES may overwrite its settings on exit, a hidden helper sets the theme again afterwards
+                        Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-SetThemeOnly'
+                    }
+                }
+                else { Write-Host "  Тему в настройках выбрать не удалось: $res" -ForegroundColor Yellow }
+            }
+            catch { Write-Host "  Тему в настройках выбрать не удалось: $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
+    }
     if ($id -eq 'systems') {
         try { Install-CustomCfgs }
         catch { $errors++; Write-Host "  Ошибка: $($_.Exception.Message)" -ForegroundColor Red }
@@ -430,5 +534,6 @@ if ($sumSkipped) { Write-Host "  Пропущено файлов: $sumSkipped" -
 Write-Host
 if ($errors) { Write-Host "  Завершено с ошибками: $errors. Запустите обновление позже." -ForegroundColor Yellow }
 else { Write-Host '  Готово.' -ForegroundColor Green }
+if ($script:ThemeSelected) { Write-Host '  Тема в настройках: ckau-book' -ForegroundColor White }
 if ($sumDone -or $sumRemoved -or $script:CustomApplied) { Write-Host '  Перезапустите RetroBat, чтобы изменения вступили в силу.' -ForegroundColor Yellow }
 Wait-Exit 15
