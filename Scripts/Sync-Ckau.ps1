@@ -178,6 +178,41 @@ function Install-CustomCfgs {
     $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
 }
 
+# Gamepad through XInput (Xbox-compatible pads). Works in any console window, PadToKey is not needed.
+$script:PadPrev = 0
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CkauPad {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct State { public uint Packet; public ushort Buttons; public byte LT; public byte RT; public short LX; public short LY; public short RX; public short RY; }
+    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int i, out State s);
+    public static int Buttons() {
+        int r = 0;
+        for (int i = 0; i < 4; i++) { State s; if (XInputGetState(i, out s) == 0) r |= s.Buttons; }
+        return r;
+    }
+}
+'@
+    $script:PadOk = $true
+    $script:PadPrev = [CkauPad]::Buttons()
+}
+catch { $script:PadOk = $false }
+
+# returns up / down / enter / zero on a new button press, otherwise nothing
+function Get-PadAction {
+    if (-not $script:PadOk) { return $null }
+    try { $now = [CkauPad]::Buttons() } catch { $script:PadOk = $false; return $null }
+    $new = $now -band (-bnot $script:PadPrev)
+    $script:PadPrev = $now
+    if ($new -band 0x0001) { return 'up' }                # D-pad up
+    if ($new -band 0x0002) { return 'down' }              # D-pad down
+    if ($new -band 0x1010) { return 'enter' }             # A or Start
+    if ($new -band 0x2020) { return 'zero' }              # B or Back/Select
+    return $null
+}
+
 # Menu: arrows move, Enter confirms, digits pick directly (a gamepad can send the same keys via PadToKey)
 function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
@@ -185,6 +220,7 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     $end = (Get-Date).AddSeconds($Seconds)
     $shown = -1; $first = $true; $top = 0
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
+    if ($script:PadOk) { Write-Host '  Геймпад: D-pad - выбор, A или Start - подтвердить, B или Select - 0' -ForegroundColor DarkGray }
     while ($true) {
         $left = 0
         if ($Seconds -gt 0) { $left = [int][Math]::Ceiling(($end - (Get-Date)).TotalSeconds); if ($left -le 0) { return $Items[$Default].Id } }
@@ -199,7 +235,16 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
         if ($first) { $top = [Console]::CursorTop - ($Items.Count + 1); $first = $false }
         $redraw = $false
         while (-not $redraw) {
-            if ([Console]::KeyAvailable) {
+            $pad = Get-PadAction
+            if ($pad) {
+                $Seconds = 0
+                if ($pad -eq 'up') { $sel = ($sel + $Items.Count - 1) % $Items.Count }
+                elseif ($pad -eq 'down') { $sel = ($sel + 1) % $Items.Count }
+                elseif ($pad -eq 'enter') { return $Items[$sel].Id }
+                elseif ($pad -eq 'zero') { foreach ($it in $Items) { if ($it.Key -eq '0') { return $it.Id } } }
+                $redraw = $true
+            }
+            elseif ([Console]::KeyAvailable) {
                 $key = [Console]::ReadKey($true)
                 $Seconds = 0                                   # any key stops the countdown
                 if ($key.Key -eq 'UpArrow') { $sel = ($sel + $Items.Count - 1) % $Items.Count }

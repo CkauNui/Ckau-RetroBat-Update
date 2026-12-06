@@ -22,8 +22,6 @@ call :get files/ckau-retrobat-update.menu ckau-retrobat-update.menu || goto fail
 call :get files/ckau-retrobat-update-logo.png ckau-retrobat-update-logo.png || goto fail
 call :get files/ckau-retrobat-update-fanart.jpg ckau-retrobat-update-fanart.jpg || goto fail
 
-call :get files/ckau-retrobat-update.keys ckau-retrobat-update.keys
-
 rem ---- 1. RetroBat menu entry ----
 powershell -NoProfile -ExecutionPolicy Bypass -File "Scripts\Add-CkauService.ps1"
 

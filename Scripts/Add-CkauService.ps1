@@ -13,9 +13,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $base 'ckau-retrobat-update-logo.png') -Destination $media -Force
     Copy-Item -LiteralPath (Join-Path $base 'ckau-retrobat-update-fanart.jpg') -Destination $media -Force
 
-    # gamepad profile for PadToKey (optional)
-    $keys = Join-Path $base 'ckau-retrobat-update.keys'
-    if (Test-Path -LiteralPath $keys) { Copy-Item -LiteralPath $keys -Destination $esMenu -Force }
+    # an old PadToKey profile would duplicate gamepad presses
+    Remove-Item -LiteralPath (Join-Path $esMenu 'ckau-retrobat-update.menu.keys') -Force -ErrorAction SilentlyContinue
 
     $entry = @'
 	<game>
