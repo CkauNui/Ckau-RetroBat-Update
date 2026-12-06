@@ -30,7 +30,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "Scripts\Sync-Ckau.ps1"
 
 rem ---- future sections (BIOS, settings) go here ----
 
-timeout /t 15
 exit
 
 :get

@@ -51,17 +51,18 @@ function Backup-File([string]$Path, [string]$Name, [string]$Rel) {
     Copy-Item -LiteralPath $Path -Destination $to -Force
 }
 
-function Get-Url([string]$Url, [string]$OutFile) {
-    $opts = @()
+function Get-Url([string]$Url, [string]$OutFile, [switch]$Progress) {
+    # small files are silent, big archives show a progress bar
+    $opts = @(); if ($Progress) { $opts += '-#' } else { $opts += '-s', '-S' }
     if ($env:CURL_OPTS) { $opts += $env:CURL_OPTS }
     & curl.exe @opts -f -L --retry 3 -o $OutFile $Url
     if ($LASTEXITCODE -ne 0) { throw "ошибка загрузки: $Url" }
 }
 
 function Sync-Folder {
-    param($Title, $Name, $Repo, $Branch, $Prefix, $Filter, $Dest, [switch]$CheckXml)
+    param($Title, $Name, $Repo, $Branch, $Prefix, $Filter, $Dest, [switch]$CheckXml, [string]$Step)
 
-    Write-Host "`n== $Title ==" -ForegroundColor Cyan
+    Show-Step $Step $Title
     $tree = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/git/trees/${Branch}?recursive=1" -Headers @{ 'User-Agent' = 'Ckau-Update' }
     if ($tree.truncated) { throw 'GitHub вернул неполный список файлов' }
 
@@ -83,7 +84,7 @@ function Sync-Folder {
         foreach ($p in $json.PSObject.Properties) { $state[$p.Name] = $p.Value }
     }
 
-    $need = @(); $kept = @(); $done = 0; $removed = 0
+    $need = @(); $kept = @(); $done = 0; $removed = 0; $skipped = 0
     $tmp = Join-Path $Base ('Temp-' + $Name)
     try {
         foreach ($rel in $remote.Keys) {
@@ -100,9 +101,9 @@ function Sync-Folder {
         New-Item -ItemType Directory -Path $tmp | Out-Null
         $unpacked = $null
         if ($need.Count -gt 150) {
-            Write-Host "Файлов к загрузке: $($need.Count). Скачиваю архив целиком..."
+            Write-Host "  Файлов к загрузке: $($need.Count). Скачиваю архив целиком..." -ForegroundColor Gray
             $zip = Join-Path $tmp 'repo.zip'
-            Get-Url "https://github.com/$Repo/archive/refs/heads/$Branch.zip" $zip
+            Get-Url "https://github.com/$Repo/archive/refs/heads/$Branch.zip" $zip -Progress
             & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $tmp
             Remove-Item -LiteralPath $zip -Force
             $top = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
@@ -119,11 +120,11 @@ function Sync-Folder {
                 $source = Join-Path $tmp 'one.file'
                 $url = (($Prefix + $rel).Split('/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
                 Get-Url "https://raw.githubusercontent.com/$Repo/$Branch/$url" $source
-                if ((Get-BlobSha $source) -ne $remote[$rel]) { Write-Host "Пропущен (не совпала сумма): $rel" -ForegroundColor Yellow; continue }
+                if ((Get-BlobSha $source) -ne $remote[$rel]) { Write-Host "  Пропущен (не совпала сумма): $rel" -ForegroundColor Yellow; $skipped++; continue }
             }
             if ($CheckXml) {
                 try { $null = [xml](Get-Content -LiteralPath $source -Raw -Encoding UTF8) }
-                catch { Write-Host "Пропущен (ошибка XML): $rel" -ForegroundColor Yellow; continue }
+                catch { Write-Host "  Пропущен (ошибка XML): $rel" -ForegroundColor Yellow; $skipped++; continue }
             }
             $path = Join-Path $Dest $rel
             New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
@@ -150,8 +151,10 @@ function Sync-Folder {
         $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
     }
-    Write-Host "Обновлено: $done, удалено: $removed"
-    if ($kept.Count) { Write-Host "Оставлены ваши изменённые файлы: $($kept.Count)" -ForegroundColor Yellow }
+    if ($done -or $removed) { Write-Host "  Обновлено: $done, удалено: $removed" -ForegroundColor Green }
+    else { Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray }
+    if ($kept.Count) { Write-Host "  Оставлены ваши изменённые файлы: $($kept.Count)" -ForegroundColor Yellow }
+    $script:Report += , @{ Title = $Title; Done = $done; Removed = $removed; Kept = $kept.Count; Skipped = $skipped; Error = $null }
 }
 
 # the user's own files from Custom-cfgs always win
@@ -173,7 +176,8 @@ function Install-CustomCfgs {
         Copy-Item -LiteralPath $f.FullName -Destination $target -Force
         # remembered, so removing the file from Custom-cfgs brings the repository version back
         if ($state.ContainsKey($f.Name)) { $state[$f.Name] = New-Entry $target $sha }
-        Write-Host "Ваш конфиг применён: $($f.Name)"
+        Write-Host "  Ваш конфиг применён: $($f.Name)" -ForegroundColor Green
+        $script:CustomApplied++
     }
     $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
 }
@@ -251,6 +255,44 @@ function Get-PadAction {
     return $null
 }
 
+$script:Report = @()
+$script:CustomApplied = 0
+
+# section header: [2/4] Title and a thin line
+function Show-Step([string]$Step, [string]$Title) {
+    Write-Host
+    $label = if ($Step) { "  [$Step] $Title" } else { "  $Title" }
+    Write-Host $label -ForegroundColor Cyan
+    Write-Host ('  ' + ([string][char]0x2500 * 60)) -ForegroundColor DarkGray
+}
+
+# Space-invader banner, one pixel is two block characters
+function Show-Banner {
+    $rows = '00100000100', '00010001000', '00111111100', '01101110110', '11111111111', '10111111101', '10100000101', '00011011000'
+    Write-Host
+    foreach ($r in $rows) {
+        $line = ($r.ToCharArray() | ForEach-Object { if ($_ -eq '1') { [string][char]0x2588 * 2 } else { '  ' } }) -join ''
+        Write-Host ('    ' + $line) -ForegroundColor Green
+    }
+}
+
+# Final countdown: any key or gamepad button closes the window at once
+function Wait-Exit([int]$Seconds) {
+    while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
+    if ($script:PadOk) { try { $script:PadPrev = [CkauPad]::Poll() } catch { } }
+    try { [Console]::CursorVisible = $false } catch { }
+    $end = (Get-Date).AddSeconds($Seconds)
+    Write-Host
+    while ($true) {
+        $left = [int][Math]::Ceiling(($end - (Get-Date)).TotalSeconds)
+        if ($left -le 0) { break }
+        Write-Host ("`r  Выход через $left сек. или нажмите любую кнопку".PadRight(72)) -NoNewline
+        if ((Get-PadAction) -or [Console]::KeyAvailable) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Write-Host
+}
+
 # Menu: arrows move, Enter confirms, digits pick directly (a gamepad can send the same keys via PadToKey)
 function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
@@ -258,6 +300,7 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     $end = (Get-Date).AddSeconds($Seconds)
     $shown = -1; $first = $true; $top = 0
     Clear-Host                                               # every menu on a clean screen
+    Show-Banner
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
     if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
     elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
@@ -273,9 +316,10 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
             $text = ('  {0} {1} - {2}' -f $(if ($i -eq $sel) { '>' } else { ' ' }), $Items[$i].Key, $Items[$i].Text).PadRight(72)
             if ($i -eq $sel) { Write-Host $text -ForegroundColor Black -BackgroundColor Gray } else { Write-Host $text }
         }
-        $status = if ($left -gt 0) { "  Без выбора через $left сек. будет выбрано: $($Items[$Default].Text)" } else { '' }
+        Write-Host ''.PadRight(72)
+        $status = if ($left -gt 0) { "  При бездействии через $left сек. будет выбрано: $($Items[$Default].Text)" } else { '' }
         Write-Host $status.PadRight(72)
-        if ($first) { $top = [Console]::CursorTop - ($Items.Count + 1); $first = $false }
+        if ($first) { $top = [Console]::CursorTop - ($Items.Count + 2); $first = $false }
         $redraw = $false
         while (-not $redraw) {
             $pad = Get-PadAction
@@ -326,8 +370,8 @@ while (-not $selected) {
         'exit'    { exit 0 }
         'addons' {
             $addonItems = @(
-                @{ Key = '1'; Id = '4k';    Text = '4K-изображения систем (около 875 МБ)' }
-                @{ Key = '2'; Id = 'video'; Text = 'HD-видео (около 1,3 ГБ)' }
+                @{ Key = '1'; Id = '4k';    Text = '4K-изображения систем (около 860 МБ)' }
+                @{ Key = '2'; Id = 'video'; Text = 'HD-видео (около 2,6 ГБ)' }
                 @{ Key = '3'; Id = 'both';  Text = 'Оба аддона' }
                 @{ Key = '0'; Id = 'back';  Text = 'Назад' }
             )
@@ -352,16 +396,39 @@ $jobs = @{
 }
 
 $errors = 0
+$count = @($selected).Count
+$n = 0
 foreach ($id in $selected) {
+    $n++
     $job = $jobs[$id]
-    try { Sync-Folder @job }
-    catch { $errors++; Write-Host "Ошибка: $($_.Exception.Message)" -ForegroundColor Red }
+    try { Sync-Folder @job -Step "$n/$count" }
+    catch {
+        $errors++
+        $script:Report += , @{ Title = $job.Title; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $_.Exception.Message }
+        Write-Host "  Ошибка: $($_.Exception.Message)" -ForegroundColor Red
+    }
     if ($id -eq 'systems') {
         try { Install-CustomCfgs }
-        catch { $errors++; Write-Host "Ошибка: $($_.Exception.Message)" -ForegroundColor Red }
+        catch { $errors++; Write-Host "  Ошибка: $($_.Exception.Message)" -ForegroundColor Red }
     }
 }
 
-if ($errors) { Write-Host "`nЗавершено с ошибками: $errors. Запустите обновление позже." -ForegroundColor Yellow }
-else { Write-Host "`nГотово." -ForegroundColor Green }
-Write-Host 'Перезапустите RetroBat, чтобы изменения вступили в силу.'
+# summary
+Show-Step '' 'ИТОГ'
+$sumDone = 0; $sumRemoved = 0; $sumKept = 0; $sumSkipped = 0
+foreach ($r in $script:Report) {
+    if ($r.Error) { Write-Host ("  ОШИБКА  {0}: {1}" -f $r.Title, $r.Error) -ForegroundColor Red; continue }
+    $sumDone += $r.Done; $sumRemoved += $r.Removed; $sumKept += $r.Kept; $sumSkipped += $r.Skipped
+    if ($r.Done -or $r.Removed) { Write-Host ("  OK      {0}: обновлено {1}, удалено {2}" -f $r.Title, $r.Done, $r.Removed) -ForegroundColor Green }
+    else { Write-Host ("  OK      {0}: без изменений" -f $r.Title) -ForegroundColor Gray }
+}
+Write-Host
+Write-Host "  Всего обновлено: $sumDone, удалено: $sumRemoved" -ForegroundColor White
+if ($script:CustomApplied) { Write-Host "  Ваших конфигов применено: $($script:CustomApplied)" -ForegroundColor White }
+if ($sumKept) { Write-Host "  Оставлено ваших изменённых файлов: $sumKept" -ForegroundColor Yellow }
+if ($sumSkipped) { Write-Host "  Пропущено файлов: $sumSkipped" -ForegroundColor Yellow }
+Write-Host
+if ($errors) { Write-Host "  Завершено с ошибками: $errors. Запустите обновление позже." -ForegroundColor Yellow }
+else { Write-Host '  Готово.' -ForegroundColor Green }
+if ($sumDone -or $sumRemoved -or $script:CustomApplied) { Write-Host '  Перезапустите RetroBat, чтобы изменения вступили в силу.' -ForegroundColor Yellow }
+Wait-Exit 15
