@@ -322,6 +322,38 @@ public static class CkauPad {
 }
 catch { $script:PadError = $_.Exception.Message }
 
+# Give the focus back to EmulationStation before this window closes (otherwise Windows may leave ES inactive)
+$script:FocusOk = $false
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CkauFocus {
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    public static bool Activate(IntPtr h) {
+        if (h == IntPtr.Zero) return false;
+        if (IsIconic(h)) ShowWindow(h, 9);
+        keybd_event(0x12, 0, 0, UIntPtr.Zero);      // a tap on Alt lets SetForegroundWindow through
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        return SetForegroundWindow(h);
+    }
+}
+'@
+    $script:FocusOk = $true
+}
+catch { }
+function Focus-Es {
+    if (-not $script:FocusOk) { return }
+    try {
+        $es = Get-Process -Name emulationstation -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if ($es) { $null = [CkauFocus]::Activate($es.MainWindowHandle) }
+    }
+    catch { }
+}
+
 # returns up / down / enter / zero on a new press, otherwise nothing
 function Get-PadAction {
     if (-not $script:PadOk) { return $null }
@@ -448,7 +480,7 @@ while (-not $selected) {
         'all'     { $selected = 'systems', 'theme', '4k', 'video' }
         'systems' { $selected = @('systems') }
         'theme'   { $selected = @('theme') }
-        'exit'    { exit 0 }
+        'exit'    { Focus-Es; exit 0 }
         'addons' {
             $addonItems = @(
                 @{ Key = '1'; Id = '4k';    Text = '4K-изображения систем (около 860 МБ)' }
@@ -528,3 +560,4 @@ else { Write-Host '  Готово.' -ForegroundColor Green }
 if ($script:ThemeSelected) { Write-Host '  Тема в настройках: ckau-book' -ForegroundColor White }
 if ($sumDone -or $sumRemoved -or $script:CustomApplied) { Write-Host '  Перезапустите RetroBat, чтобы изменения вступили в силу.' -ForegroundColor Yellow }
 Wait-Exit 15
+Focus-Es
