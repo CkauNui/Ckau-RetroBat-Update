@@ -249,7 +249,7 @@ function Get-DriveId([string]$Src) {
 # Nothing is ever deleted. Only files that are in the archive are touched, and a file the user has changed is kept.
 # Settings (in Ckau-RetroBat-Update-Service.cmd): CKAU_PACK_URL, CKAU_PACK_EXCLUDE (patterns separated by ;), CKAU_PACK_OVERWRITE=1
 function Install-Pack([string]$Step) {
-    Show-Step $Step 'Дополнения (bios, emulators, roms)'
+    Show-Step $Step 'Биосы'
     $id = Get-DriveId $env:CKAU_PACK_URL
     if (-not $id) { throw 'неверная ссылка на Google Диск (CKAU_PACK_URL)' }
 
@@ -323,7 +323,7 @@ function Install-Pack([string]$Step) {
     if ($done) { Write-Host "  Установлено: $done" -ForegroundColor Green }
     else { Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray }
     if ($kept) { Write-Host "  Оставлены ваши файлы, отличающиеся от архива: $kept" -ForegroundColor Yellow }
-    $script:Report += , @{ Title = 'Дополнения'; Done = $done; Removed = 0; Kept = $kept; Skipped = $skipped; Error = $null }
+    $script:Report += , @{ Title = 'Биосы'; Done = $done; Removed = 0; Kept = $kept; Skipped = $skipped; Error = $null }
 }
 
 # the user's own files from Custom-cfgs always win
@@ -558,15 +558,18 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
 
 $selected = $null
 while (-not $selected) {
+    # numbers follow the order; "update all" is always the last numbered item
     $mainItems = @(
-        @{ Key = '1'; Id = 'systems'; Text = 'Скачать/Обновить кастомные системы' }
-        @{ Key = '2'; Id = 'theme';   Text = 'Скачать/Обновить тему "Ckau-Book"' }
-        @{ Key = '3'; Id = 'addons';  Text = 'Скачать/Обновить аддоны' }
-        @{ Key = '4'; Id = 'all';     Text = 'Обновить всё' }
+        @{ Id = 'systems'; Text = 'Скачать/Обновить кастомные системы' }
+        @{ Id = 'theme';   Text = 'Скачать/Обновить тему "Ckau-Book"' }
+        @{ Id = 'addons';  Text = 'Скачать/Обновить аддоны для темы' }
     )
-    if ($env:CKAU_PACK_URL) { $mainItems += @{ Key = '5'; Id = 'pack'; Text = 'Скачать/Обновить дополнения (bios, emulators, roms)' } }
+    if ($env:CKAU_PACK_URL) { $mainItems += @{ Id = 'pack'; Text = 'Скачать/Обновить биосы' } }
+    $mainItems += @{ Id = 'all'; Text = 'Обновить всё' }
+    for ($k = 0; $k -lt $mainItems.Count; $k++) { $mainItems[$k].Key = [string]($k + 1) }
+    $defaultIndex = $mainItems.Count - 1
     $mainItems += @{ Key = '0'; Id = 'exit'; Text = 'Выход' }
-    switch (Select-Item 'CKAU UPDATE' $mainItems 3 30) {
+    switch (Select-Item 'CKAU UPDATE' $mainItems $defaultIndex 30) {
         'all'     { $selected = @('systems', 'theme', '4k', 'video'); if ($env:CKAU_PACK_URL) { $selected += 'pack' } }
         'pack'    { $selected = @('pack') }
         'systems' { $selected = @('systems') }
@@ -604,7 +607,7 @@ $count = @($selected).Count
 $n = 0
 foreach ($id in $selected) {
     $n++
-    $job = if ($id -eq 'pack') { @{ Title = 'Дополнения' } } else { $jobs[$id] }
+    $job = if ($id -eq 'pack') { @{ Title = 'Биосы' } } else { $jobs[$id] }
     try { if ($id -eq 'pack') { Install-Pack "$n/$count" } else { Sync-Folder @job -Step "$n/$count" } }
     catch {
         $errors++
