@@ -110,8 +110,9 @@ function Invoke-Tracked([string]$File, [string]$ArgLine, [string]$Text) {
     if ($p.ExitCode -ne 0) { throw "ошибка: $Text (код $($p.ExitCode))" }
 }
 
-# es_settings.cfg: select the theme (UTF-8 with or without BOM is kept)
-function Set-ThemeSet([string]$Name = 'ckau-book') {
+# es_settings.cfg: set values, add the line when it is missing (UTF-8 with or without BOM is kept)
+# $Settings: @{ Type = 'bool'|'string'|'int'; Name = '...'; Value = '...' }
+function Set-EsSettings($Settings) {
     $file = Join-Path $EsDir 'es_settings.cfg'
     if (-not (Test-Path -LiteralPath $file)) { return 'нет файла es_settings.cfg' }
     $bytes  = [IO.File]::ReadAllBytes($file)
@@ -119,15 +120,21 @@ function Set-ThemeSet([string]$Name = 'ckau-book') {
     $utf8   = New-Object System.Text.UTF8Encoding($false, $true)
     $offset = if ($hasBom) { 3 } else { 0 }
     $text   = $utf8.GetString($bytes, $offset, $bytes.Length - $offset)
-    $pattern = '(<string\s+name="ThemeSet"\s+value=")[^"]*(")'
-    if ([regex]::IsMatch($text, $pattern)) { $new = [regex]::Replace($text, $pattern, '${1}' + $Name + '${2}') }
-    else {
-        $nl   = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
-        $line = '    <string name="ThemeSet" value="' + $Name + '" />' + $nl
-        $end  = $text.LastIndexOf('</config>')
-        # the settings file is <config>...</config>: the line must stay inside
-        if ($end -ge 0) { $new = $text.Insert($end, $line) }
-        else { $new = $text.TrimEnd() + $nl + $line }
+    $new    = $text
+    $nl     = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $indent = if ($text -match '(?m)^\t<') { "`t" } else { '    ' }
+    foreach ($s in $Settings) {
+        $pattern = '(<(?:bool|string|int)\s+name="' + [regex]::Escape($s.Name) + '"\s+value=")[^"]*(")'
+        if ([regex]::IsMatch($new, $pattern)) {
+            $new = [regex]::Replace($new, $pattern, { param($m) $m.Groups[1].Value + $s.Value + $m.Groups[2].Value })
+        }
+        else {
+            $line = $indent + '<' + $s.Type + ' name="' + $s.Name + '" value="' + $s.Value + '" />' + $nl
+            $end  = $new.LastIndexOf('</config>')
+            # the settings file is <config>...</config>: the line must stay inside
+            if ($end -ge 0) { $new = $new.Insert($end, $line) }
+            else { $new = $new.TrimEnd() + $nl + $line }
+        }
     }
     if ($new -ceq $text) { return 'ok' }
     Copy-Item -LiteralPath $file -Destination "$file.ckau.bak" -Force
@@ -289,7 +296,7 @@ function Install-Pack([string]$Step) {
         foreach ($rel in @($state.Keys)) { if (-not (Test-Path -LiteralPath (Join-Path $Root $rel))) { $missing++ } }
         if ($meta.sig -eq $sig -and $missing -gt 0) { Write-Host "  Не хватает файлов: $missing. Скачиваю архив заново" -ForegroundColor Yellow }
         if ($meta.sig -eq $sig -and $missing -eq 0) {
-            Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray
+            Write-Host '  Архив на Google Диске не изменился с прошлой загрузки, скачивание не нужно' -ForegroundColor Gray
             $script:Report += , @{ Title = 'Биосы'; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $null }
             return
         }
@@ -655,10 +662,14 @@ foreach ($id in $selected) {
         $last = $script:Report[-1]
         if ($last -and -not $last.Error -and $last.Done -gt 0) {
             try {
-                $res = Set-ThemeSet 'ckau-book'
+                $res = Set-EsSettings @(
+                    @{ Type = 'string'; Name = 'ThemeSet'; Value = 'ckau-book' }
+                    @{ Type = 'bool'; Name = 'EnableSounds'; Value = 'true' }
+                    @{ Type = 'bool'; Name = 'IgnoreLeadingArticles'; Value = 'true' }
+                )
                 if ($res -eq 'ok') {
                     $script:ThemeSelected = $true
-                    Write-Host '  Тема ckau-book выбрана в настройках EmulationStation' -ForegroundColor Green
+                    Write-Host '  В настройках EmulationStation: тема ckau-book, звуки и игнор артиклей включены' -ForegroundColor Green
                 }
                 else { Write-Host "  Тему в настройках выбрать не удалось: $res" -ForegroundColor Yellow }
             }
