@@ -284,7 +284,11 @@ function Install-Pack([string]$Step) {
     $sig = Get-PackSignature $url
     if ($sig -and (Test-Path -LiteralPath $metaFile)) {
         $meta = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($meta.sig -eq $sig) {
+        # files installed earlier must still exist, otherwise the archive is needed again
+        $missing = 0
+        foreach ($rel in @($state.Keys)) { if (-not (Test-Path -LiteralPath (Join-Path $Root $rel))) { $missing++ } }
+        if ($meta.sig -eq $sig -and $missing -gt 0) { Write-Host "  Не хватает файлов: $missing. Скачиваю архив заново" -ForegroundColor Yellow }
+        if ($meta.sig -eq $sig -and $missing -eq 0) {
             Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray
             $script:Report += , @{ Title = 'Биосы'; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $null }
             return
