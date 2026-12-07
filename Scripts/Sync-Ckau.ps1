@@ -504,6 +504,20 @@ $script:Report = @()
 $script:CustomApplied = 0
 $script:ThemeSelected = $false
 
+# which blocks "update all" runs (State\settings.json)
+$script:SettingsFile = Join-Path $StateDir 'settings.json'
+$script:Enabled = @{ systems = $true; theme = $true; '4k' = $true; video = $true; pack = $true }
+try {
+    if (Test-Path -LiteralPath $script:SettingsFile) {
+        $saved = Get-Content -LiteralPath $script:SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($k in @($script:Enabled.Keys)) { if ($null -ne $saved.$k) { $script:Enabled[$k] = [bool]$saved.$k } }
+    }
+}
+catch { }
+function Save-UpdateSettings {
+    try { $script:Enabled | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsFile -Encoding UTF8 } catch { }
+}
+
 # section header: [2/4] Title and a thin line
 function Show-Step([string]$Step, [string]$Title) {
     Write-Host
@@ -540,7 +554,7 @@ function Wait-Exit([int]$Seconds) {
 }
 
 # Menu: arrows move, Enter confirms, digits pick directly (a gamepad can send the same keys via PadToKey)
-function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
+function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds, [string]$Note = '') {
     while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
     $sel = $Default
     $end = (Get-Date).AddSeconds($Seconds)
@@ -548,6 +562,7 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
     Clear-Host                                               # every menu on a clean screen
     Show-Banner
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
+    if ($Note) { Write-Host "  $Note" -ForegroundColor Yellow }
     if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
     elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
     else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): Крестовина Вверх/Вниз - выбор, Вправо или ABXY - подтвердить, Влево - назад" -ForegroundColor DarkGray }
@@ -559,8 +574,15 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds) {
         $shown = $left
         if (-not $first) { [Console]::SetCursorPosition(0, $top) }
         for ($i = 0; $i -lt $Items.Count; $i++) {
-            $text = ('  {0} {1} - {2}' -f $(if ($i -eq $sel) { '>' } else { ' ' }), $Items[$i].Key, $Items[$i].Text).PadRight(72)
-            if ($i -eq $sel) { Write-Host $text -ForegroundColor Black -BackgroundColor Gray } else { Write-Host $text }
+            $mark = [string]$Items[$i].Mark
+            $text = ('  {0} {1} - {2}' -f $(if ($i -eq $sel) { '>' } else { ' ' }), $Items[$i].Key, $Items[$i].Text)
+            if ($mark) { $text = $text.PadRight(58) }
+            if ($i -eq $sel) { Write-Host ($text + $mark).PadRight(72) -ForegroundColor Black -BackgroundColor Gray }
+            elseif ($mark) {
+                Write-Host $text -NoNewline
+                Write-Host $mark.PadRight(72 - $text.Length) -ForegroundColor $(if ($Items[$i].On) { 'Green' } else { 'Red' })
+            }
+            else { Write-Host $text.PadRight(72) }
         }
         Write-Host ''.PadRight(72)
         $status = if ($left -gt 0) { "  При бездействии через $left сек. будет выбрано: $($Items[$Default].Text)" } else { '' }
@@ -609,12 +631,38 @@ while (-not $selected) {
         @{ Id = 'addons';  Text = 'Скачать/Обновить аддоны для темы' }
     )
     if ($env:CKAU_PACK_URL) { $mainItems += @{ Id = 'pack'; Text = 'Скачать/Обновить биосы' } }
+    $mainItems += @{ Id = 'settings'; Text = 'Настройка обновлений' }
     $mainItems += @{ Id = 'all'; Text = 'Обновить всё' }
     for ($k = 0; $k -lt $mainItems.Count; $k++) { $mainItems[$k].Key = [string]($k + 1) }
     $defaultIndex = $mainItems.Count - 1
     $mainItems += @{ Key = '0'; Id = 'exit'; Text = 'Выход' }
     switch (Select-Item 'CKAU UPDATE' $mainItems $defaultIndex 30) {
-        'all'     { $selected = @('systems', 'theme', '4k', 'video'); if ($env:CKAU_PACK_URL) { $selected += 'pack' } }
+        'all' {
+            $plan = @('systems', 'theme', '4k', 'video')
+            if ($env:CKAU_PACK_URL) { $plan += 'pack' }
+            $plan = @($plan | Where-Object { $script:Enabled[$_] })
+            if ($plan.Count -eq 0) { Write-Host; Write-Host '  Всё отключено в настройке обновлений, включите нужные пункты.' -ForegroundColor Yellow; Start-Sleep -Seconds 3 }
+            else { $selected = $plan }
+        }
+        'settings' {
+            $def = 0
+            while ($true) {
+                $names = [ordered]@{ systems = 'Кастомные системы'; theme = 'Тема "Ckau-Book"'; '4k' = 'Аддон 4K-изображений'; video = 'Аддон HD-видео' }
+                if ($env:CKAU_PACK_URL) { $names['pack'] = 'Биосы' }
+                $setItems = @(); $n2 = 0
+                foreach ($key in $names.Keys) {
+                    $n2++
+                    $on = [bool]$script:Enabled[$key]
+                    $setItems += @{ Key = [string]$n2; Id = $key; Text = 'Обновление: ' + $names[$key]; Mark = $(if ($on) { '[ Вкл ]' } else { '[ Выкл ]' }); On = $on }
+                }
+                $setItems += @{ Key = '0'; Id = 'back'; Text = 'Назад' }
+                $r = Select-Item 'НАСТРОЙКА ОБНОВЛЕНИЙ' $setItems $def 0 'Настройки применяются к пункту «Обновить всё». Выбор пункта включает или выключает его.'
+                if ($r -eq 'back') { break }
+                $script:Enabled[$r] = -not $script:Enabled[$r]
+                Save-UpdateSettings
+                $def = [array]::IndexOf(@($names.Keys), $r)
+            }
+        }
         'pack'    { $selected = @('pack') }
         'systems' { $selected = @('systems') }
         'theme'   { $selected = @('theme') }
