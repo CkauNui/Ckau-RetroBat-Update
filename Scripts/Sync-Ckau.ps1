@@ -296,7 +296,7 @@ function Install-Pack([string]$Step) {
         foreach ($rel in @($state.Keys)) { if (-not (Test-Path -LiteralPath (Join-Path $Root $rel))) { $missing++ } }
         if ($meta.sig -eq $sig -and $missing -gt 0) { Write-Host "  Не хватает файлов: $missing. Скачиваю архив заново" -ForegroundColor Yellow }
         if ($meta.sig -eq $sig -and $missing -eq 0) {
-            Write-Host '  Архив на Google Диске не изменился с прошлой загрузки, скачивание не нужно' -ForegroundColor Gray
+            Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray
             $script:Report += , @{ Title = 'Биосы'; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $null }
             return
         }

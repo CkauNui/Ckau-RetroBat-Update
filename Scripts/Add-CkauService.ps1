@@ -19,7 +19,7 @@ try {
     $entry = @'
 	<game>
 		<path>./ckau-retrobat-update.menu</path>
-		<name>.Ckau Update Service.</name>
+		<name>Ckau Update</name>
 		<desc>Скрипт обновления контента: темы Ckau-Book, аддонов, кастомных систем, биосов</desc>
 		<image>./media/ckau-retrobat-update-logo.png</image>
 		<marquee>./media/ckau-retrobat-update-logo.png</marquee>
