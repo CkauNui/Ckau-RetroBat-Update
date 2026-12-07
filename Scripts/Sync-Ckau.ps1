@@ -285,7 +285,7 @@ function Install-Pack([string]$Step) {
     if ($sig -and (Test-Path -LiteralPath $metaFile)) {
         $meta = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($meta.sig -eq $sig) {
-            Write-Host '  Архив на Google Диске не изменился с прошлой загрузки, скачивание не нужно' -ForegroundColor Gray
+            Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray
             $script:Report += , @{ Title = 'Биосы'; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $null }
             return
         }
