@@ -237,6 +237,95 @@ function Sync-Folder {
     $script:Report += , @{ Title = $Title; Done = $done; Removed = $removed; Kept = $kept.Count; Skipped = $skipped; Error = $null }
 }
 
+# Google Drive file id from a link or a bare id
+function Get-DriveId([string]$Src) {
+    if ($Src -match '/d/([A-Za-z0-9_-]+)') { return $Matches[1] }
+    if ($Src -match '[?&]id=([A-Za-z0-9_-]+)') { return $Matches[1] }
+    if ($Src -match '^[A-Za-z0-9_-]{20,}$') { return $Src }
+    return $null
+}
+
+# Extra files from a zip on Google Drive: top folders bios, emulators, roms are merged into RetroBat.
+# Nothing is ever deleted. Only files that are in the archive are touched, and a file the user has changed is kept.
+# Settings (in Ckau-RetroBat-Update-Service.cmd): CKAU_PACK_URL, CKAU_PACK_EXCLUDE (patterns separated by ;), CKAU_PACK_OVERWRITE=1
+function Install-Pack([string]$Step) {
+    Show-Step $Step 'Дополнения (bios, emulators, roms)'
+    $id = Get-DriveId $env:CKAU_PACK_URL
+    if (-not $id) { throw 'неверная ссылка на Google Диск (CKAU_PACK_URL)' }
+
+    $stateFile = Join-Path $StateDir 'pack.json'
+    $state = @{}
+    if (Test-Path -LiteralPath $stateFile) {
+        $json = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $json.PSObject.Properties) { $state[$p.Name] = $p.Value }
+    }
+    $exclude = @($env:CKAU_PACK_EXCLUDE -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $done = 0; $kept = 0; $same = 0; $skipped = 0
+    $tmp = Join-Path $Base 'Temp-pack'
+    try {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+        New-Item -ItemType Directory -Path $tmp | Out-Null
+        $zip = Join-Path $tmp 'pack.zip'
+        Get-Url "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t" $zip -Progress
+
+        $head = New-Object byte[] 2
+        $fs = [IO.File]::OpenRead($zip)
+        try { $null = $fs.Read($head, 0, 2) } finally { $fs.Dispose() }
+        if ($head[0] -ne 0x50 -or $head[1] -ne 0x4B) { throw 'Google Диск вернул не архив: проверьте доступ по ссылке или повторите позже (возможен лимит скачиваний)' }
+
+        $out = Join-Path $tmp 'x'
+        New-Item -ItemType Directory -Path $out | Out-Null
+        Invoke-Tracked "$env:SystemRoot\System32\tar.exe" ('-xf "{0}" -C "{1}"' -f $zip, $out) 'Распаковка архива'
+        Remove-Item -LiteralPath $zip -Force
+
+        # the archive may have one extra top folder
+        $tops = 'bios', 'emulators', 'roms'
+        $rootDir = $out
+        $hasTop = $tops | Where-Object { Test-Path -LiteralPath (Join-Path $out $_) }
+        if (-not $hasTop) {
+            $sub = Get-ChildItem -LiteralPath $out -Directory | Where-Object { $d = $_.FullName; $tops | Where-Object { Test-Path -LiteralPath (Join-Path $d $_) } } | Select-Object -First 1
+            if ($sub) { $rootDir = $sub.FullName }
+        }
+
+        $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+        foreach ($top in $tops) {
+            $src = Join-Path $rootDir $top
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            foreach ($f in Get-ChildItem -LiteralPath $src -Recurse -File -Force) {
+                $rel = $top + '\' + $f.FullName.Substring($src.Length).TrimStart('\')
+                $skip = $false
+                foreach ($pat in $exclude) { if ($f.Name -like $pat -or $rel -like $pat) { $skip = $true; break } }
+                if ($skip) { $skipped++; continue }
+                $dest = Join-Path $Root $rel
+                if (-not ([IO.Path]::GetFullPath($dest)).StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) { $skipped++; continue }
+
+                $sha = Get-BlobSha $f.FullName
+                if (Test-Path -LiteralPath $dest) {
+                    $cur = Get-BlobSha $dest
+                    if ($cur -eq $sha) { $state[$rel] = New-Entry $dest $sha; $same++; continue }
+                    $old = $state[$rel]
+                    $mine = $old -and $old.sha -eq $cur                 # installed by this script and not changed since
+                    if (-not $mine -and $env:CKAU_PACK_OVERWRITE -ne '1') { $kept++; continue }
+                }
+                New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+                Move-Item -LiteralPath $f.FullName -Destination $dest -Force
+                $state[$rel] = New-Entry $dest $sha
+                $done++
+                if ($done % 50 -eq 0) { Write-Inline "  Установка файлов: $done" }
+            }
+        }
+        End-Inline
+    }
+    finally {
+        $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    }
+    if ($done) { Write-Host "  Установлено: $done" -ForegroundColor Green }
+    else { Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray }
+    if ($kept) { Write-Host "  Оставлены ваши файлы, отличающиеся от архива: $kept" -ForegroundColor Yellow }
+    $script:Report += , @{ Title = 'Дополнения'; Done = $done; Removed = 0; Kept = $kept; Skipped = $skipped; Error = $null }
+}
+
 # the user's own files from Custom-cfgs always win
 function Install-CustomCfgs {
     $stateFile = Join-Path $StateDir 'systems.json'
@@ -474,10 +563,12 @@ while (-not $selected) {
         @{ Key = '2'; Id = 'theme';   Text = 'Скачать/Обновить тему "Ckau-Book"' }
         @{ Key = '3'; Id = 'addons';  Text = 'Скачать/Обновить аддоны' }
         @{ Key = '4'; Id = 'all';     Text = 'Обновить всё' }
-        @{ Key = '0'; Id = 'exit';    Text = 'Выход' }
     )
+    if ($env:CKAU_PACK_URL) { $mainItems += @{ Key = '5'; Id = 'pack'; Text = 'Скачать/Обновить дополнения (bios, emulators, roms)' } }
+    $mainItems += @{ Key = '0'; Id = 'exit'; Text = 'Выход' }
     switch (Select-Item 'CKAU UPDATE' $mainItems 3 30) {
-        'all'     { $selected = 'systems', 'theme', '4k', 'video' }
+        'all'     { $selected = @('systems', 'theme', '4k', 'video'); if ($env:CKAU_PACK_URL) { $selected += 'pack' } }
+        'pack'    { $selected = @('pack') }
         'systems' { $selected = @('systems') }
         'theme'   { $selected = @('theme') }
         'exit'    { Focus-Es; exit 0 }
@@ -513,8 +604,8 @@ $count = @($selected).Count
 $n = 0
 foreach ($id in $selected) {
     $n++
-    $job = $jobs[$id]
-    try { Sync-Folder @job -Step "$n/$count" }
+    $job = if ($id -eq 'pack') { @{ Title = 'Дополнения' } } else { $jobs[$id] }
+    try { if ($id -eq 'pack') { Install-Pack "$n/$count" } else { Sync-Folder @job -Step "$n/$count" } }
     catch {
         $errors++
         $script:Report += , @{ Title = $job.Title; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $_.Exception.Message }
