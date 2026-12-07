@@ -63,6 +63,8 @@ function End-Inline {
 }
 
 function Get-Url([string]$Url, [string]$OutFile, [switch]$Progress) {
+    # raw.githubusercontent.com caches files for about 5 minutes; a unique query string skips that cache
+    if ($Url -like 'https://raw.githubusercontent.com/*') { $Url += '?t=' + [DateTime]::UtcNow.Ticks }
     $opts = @('-s', '-S', '-f', '-L', '--retry', '3')
     if ($env:CURL_OPTS) { $opts += @($env:CURL_OPTS -split '\s+' | Where-Object { $_ }) }
     $opts += '-o', $OutFile, $Url
@@ -245,6 +247,24 @@ function Get-DriveId([string]$Src) {
     return $null
 }
 
+# Version of the archive without downloading it: size and date from the response headers (empty when Google gives none)
+function Get-PackSignature([string]$Url) {
+    $opts = @('-s', '-L', '-r', '0-0', '--max-filesize', '1024', '-m', '30', '-D', '-', '-o', 'NUL')
+    if ($env:CURL_OPTS) { $opts += @($env:CURL_OPTS -split '\s+' | Where-Object { $_ }) }
+    $opts += $Url
+    try { $lines = @(& curl.exe @opts 2>$null) } catch { return '' }
+    $total = ''; $mod = ''; $etag = ''
+    foreach ($l in $lines) {
+        $s = [string]$l
+        if ($s -match '(?i)^content-range:\s*bytes\s+\d+-\d+/(\d+)') { $total = $Matches[1] }
+        elseif ($s -match '(?i)^content-length:\s*(\d+)') { if (-not $total -or [long]$Matches[1] -gt 1) { $total = $Matches[1] } }
+        elseif ($s -match '(?i)^last-modified:\s*(.+?)\s*$') { $mod = $Matches[1] }
+        elseif ($s -match '(?i)^etag:\s*(.+?)\s*$') { $etag = $Matches[1] }
+    }
+    if (-not $total -or [long]$total -lt 1024) { return '' }
+    return "$total|$mod|$etag"
+}
+
 # Extra files from a zip on Google Drive: top folders bios, emulators, roms are merged into RetroBat.
 # Nothing is ever deleted. Only files that are in the archive are touched, and a file the user has changed is kept.
 # Settings (in Ckau-RetroBat-Update-Service.cmd): CKAU_PACK_URL, CKAU_PACK_EXCLUDE (patterns separated by ;), CKAU_PACK_OVERWRITE=1
@@ -259,6 +279,18 @@ function Install-Pack([string]$Step) {
         $json = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($p in $json.PSObject.Properties) { $state[$p.Name] = $p.Value }
     }
+    $url = "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+    $metaFile = Join-Path $StateDir 'pack-meta.json'
+    $sig = Get-PackSignature $url
+    if ($sig -and (Test-Path -LiteralPath $metaFile)) {
+        $meta = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($meta.sig -eq $sig) {
+            Write-Host '  Архив на Google Диске не изменился с прошлой загрузки, скачивание не нужно' -ForegroundColor Gray
+            $script:Report += , @{ Title = 'Биосы'; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $null }
+            return
+        }
+    }
+    if (-not $sig) { Write-Host '  Не удалось проверить версию архива, скачиваю' -ForegroundColor Gray }
     $exclude = @($env:CKAU_PACK_EXCLUDE -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $done = 0; $kept = 0; $same = 0; $skipped = 0
     $tmp = Join-Path $Base 'Temp-pack'
@@ -266,7 +298,7 @@ function Install-Pack([string]$Step) {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
         New-Item -ItemType Directory -Path $tmp | Out-Null
         $zip = Join-Path $tmp 'pack.zip'
-        Get-Url "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t" $zip -Progress
+        Get-Url $url $zip -Progress
 
         $head = New-Object byte[] 2
         $fs = [IO.File]::OpenRead($zip)
@@ -315,6 +347,7 @@ function Install-Pack([string]$Step) {
             }
         }
         End-Inline
+        if ($sig) { @{ sig = $sig } | ConvertTo-Json | Set-Content -LiteralPath $metaFile -Encoding UTF8 }
     }
     finally {
         $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
