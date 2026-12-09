@@ -563,9 +563,11 @@ function Select-Item([string]$Title, $Items, [int]$Default, [int]$Seconds, [stri
     Show-Banner
     Write-Host; Write-Host "  $Title" -ForegroundColor Cyan
     if ($Note) { Write-Host "  $Note" -ForegroundColor Yellow }
+    $back = if (@($Items | Where-Object { $_.Id -eq 'exit' }).Count) { 'выход' } else { 'назад' }
+    Write-Host "  Клавиатура: Вверх/Вниз - выбор, 1/2/3/4... - быстрый выбор, Enter - подтвердить, 0 - $back" -ForegroundColor DarkGray
     if (-not $script:PadOk) { Write-Host "  Геймпад недоступен: $($script:PadError)" -ForegroundColor DarkGray }
     elseif ([CkauPad]::Devices -eq 0) { Write-Host '  Геймпад не найден' -ForegroundColor DarkGray }
-    else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): Крестовина Вверх/Вниз - выбор, Вправо или ABXY - подтвердить, Влево - назад" -ForegroundColor DarkGray }
+    else { Write-Host "  Геймпад (найдено: $([CkauPad]::Devices)): Крестовина Вверх/Вниз - выбор, Вправо или A/B/X/Y - подтвердить, Влево - $back" -ForegroundColor DarkGray }
     try { [Console]::CursorVisible = $false } catch { }      # no blinking text cursor while the menu redraws
     try {
     while ($true) {
