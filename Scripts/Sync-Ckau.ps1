@@ -145,10 +145,10 @@ function Set-EsSettings($Settings) {
 }
 
 function Sync-Folder {
-    param($Title, $Name, $Repo, $Branch, $Prefix, $Filter, $Dest, [switch]$CheckXml, [string]$Step, [switch]$Optional)
+    param($Title, $Name, $Repo, $Branch, $Prefix, $Filter, $Dest, [switch]$CheckXml, [string]$Step, [switch]$Optional, [switch]$Quiet)
 
     # an optional folder that does not exist in the repository is silently skipped
-    if (-not $Optional) { Show-Step $Step $Title }
+    if (-not $Optional -and -not $Quiet) { Show-Step $Step $Title }
     $tree = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/git/trees/${Branch}?recursive=1" -Headers @{ 'User-Agent' = 'Ckau-Update' }
     if ($tree.truncated) { throw 'GitHub вернул неполный список файлов' }
 
@@ -162,7 +162,7 @@ function Sync-Folder {
     }
     # never delete everything because of a wrong repository or folder
     if ($remote.Count -eq 0 -and $Optional) { return }
-    if ($Optional) { Show-Step $Step $Title }
+    if ($Optional -and -not $Quiet) { Show-Step $Step $Title }
     if ($remote.Count -eq 0) { throw "в репозитории $Repo нет файлов для синхронизации" }
 
     $stateFile = Join-Path $StateDir "$Name.json"
@@ -243,6 +243,8 @@ function Sync-Folder {
         $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
     }
+    # a quiet folder (the .info files of the cores) shows nothing and is not counted in the summary
+    if ($Quiet) { return }
     if ($done -or $removed) { Write-Host "  Обновлено: $done, удалено: $removed" -ForegroundColor Green }
     else { Write-Host '  Без изменений, всё актуально' -ForegroundColor Gray }
     if ($kept.Count) { Write-Host "  Оставлены ваши изменённые файлы: $($kept.Count)" -ForegroundColor Yellow }
@@ -697,7 +699,7 @@ $jobs = @{
                  Prefix = 'cores/'; Filter = '*.dll'; Dest = (Join-Path $Root 'emulators\retroarch\cores'); Optional = $true }
     # .info files lie next to the .dll in the repository and go to the RetroArch info folder
     coresinfo = @{ Title = 'Описания ядер (.info)'; Name = 'cores-info'; Repo = $env:CKAU_SYSTEMS_REPO; Branch = $env:CKAU_SYSTEMS_BRANCH
-                 Prefix = 'cores/'; Filter = '*.info'; Dest = (Join-Path $Root 'emulators\retroarch\info'); Optional = $true }
+                 Prefix = 'cores/'; Filter = '*.info'; Dest = (Join-Path $Root 'emulators\retroarch\info'); Optional = $true; Quiet = $true }
     '4k'    = @{ Title = '4K-изображения'; Name = 'addon-4k'; Repo = $env:CKAU_4K_REPO; Branch = $env:CKAU_4K_BRANCH
                  Prefix = 'ckau-book-addons/'; Dest = (Join-Path $Themes 'ckau-book-addons') }
     video   = @{ Title = 'HD-видео'; Name = 'addon-video'; Repo = $env:CKAU_VIDEO_REPO; Branch = $env:CKAU_VIDEO_BRANCH
