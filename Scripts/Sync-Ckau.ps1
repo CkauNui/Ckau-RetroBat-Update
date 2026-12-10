@@ -145,9 +145,10 @@ function Set-EsSettings($Settings) {
 }
 
 function Sync-Folder {
-    param($Title, $Name, $Repo, $Branch, $Prefix, $Filter, $Dest, [switch]$CheckXml, [string]$Step)
+    param($Title, $Name, $Repo, $Branch, $Prefix, $Filter, $Dest, [switch]$CheckXml, [string]$Step, [switch]$Optional)
 
-    Show-Step $Step $Title
+    # an optional folder that does not exist in the repository is silently skipped
+    if (-not $Optional) { Show-Step $Step $Title }
     $tree = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/git/trees/${Branch}?recursive=1" -Headers @{ 'User-Agent' = 'Ckau-Update' }
     if ($tree.truncated) { throw 'GitHub вернул неполный список файлов' }
 
@@ -160,6 +161,8 @@ function Sync-Folder {
         $remote[$rel] = $item.sha
     }
     # never delete everything because of a wrong repository or folder
+    if ($remote.Count -eq 0 -and $Optional) { return }
+    if ($Optional) { Show-Step $Step $Title }
     if ($remote.Count -eq 0) { throw "в репозитории $Repo нет файлов для синхронизации" }
 
     $stateFile = Join-Path $StateDir "$Name.json"
@@ -690,6 +693,11 @@ $jobs = @{
                  Prefix = '.emulationstation/'; Filter = 'es_systems_*.cfg'; Dest = $EsDir; CheckXml = $true }
     theme   = @{ Title = 'Тема Ckau-Book'; Name = 'theme'; Repo = $env:CKAU_THEME_REPO; Branch = $env:CKAU_THEME_BRANCH
                  Prefix = ''; Dest = (Join-Path $Themes 'ckau-book') }
+    cores   = @{ Title = 'Ядра для систем'; Name = 'cores'; Repo = $env:CKAU_SYSTEMS_REPO; Branch = $env:CKAU_SYSTEMS_BRANCH
+                 Prefix = 'cores/'; Filter = '*.dll'; Dest = (Join-Path $Root 'emulators\retroarch\cores'); Optional = $true }
+    # .info files lie next to the .dll in the repository and go to the RetroArch info folder
+    coresinfo = @{ Title = 'Описания ядер (.info)'; Name = 'cores-info'; Repo = $env:CKAU_SYSTEMS_REPO; Branch = $env:CKAU_SYSTEMS_BRANCH
+                 Prefix = 'cores/'; Filter = '*.info'; Dest = (Join-Path $Root 'emulators\retroarch\info'); Optional = $true }
     '4k'    = @{ Title = '4K-изображения'; Name = 'addon-4k'; Repo = $env:CKAU_4K_REPO; Branch = $env:CKAU_4K_BRANCH
                  Prefix = 'ckau-book-addons/'; Dest = (Join-Path $Themes 'ckau-book-addons') }
     video   = @{ Title = 'HD-видео'; Name = 'addon-video'; Repo = $env:CKAU_VIDEO_REPO; Branch = $env:CKAU_VIDEO_BRANCH
@@ -727,6 +735,15 @@ foreach ($id in $selected) {
         }
     }
     if ($id -eq 'systems') {
+        # cores for the custom systems come from the cores folder of the same repository
+        foreach ($cid in 'cores', 'coresinfo') {
+            try { $coreJob = $jobs[$cid]; Sync-Folder @coreJob -Step '' }
+            catch {
+                $errors++
+                $script:Report += , @{ Title = $jobs[$cid].Title; Done = 0; Removed = 0; Kept = 0; Skipped = 0; Error = $_.Exception.Message }
+                Write-Host "  Ошибка: $($_.Exception.Message)" -ForegroundColor Red
+            }
+        }
         try { Install-CustomCfgs }
         catch { $errors++; Write-Host "  Ошибка: $($_.Exception.Message)" -ForegroundColor Red }
     }
